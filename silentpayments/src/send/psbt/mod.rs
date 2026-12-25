@@ -21,7 +21,7 @@ use bitcoin::secp256k1::{PublicKey, Scalar};
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
 };
 
 pub mod sign;
@@ -65,7 +65,8 @@ impl Default for DataForPartialSecret {
 ///
 /// * `psbt` - A mutable reference to the [`Psbt`] to process
 /// * `k` - A key provider implementing the [`GetKey`] trait
-/// * `recipients` - A slice of [`SilentPaymentCode`] representing the recipients
+/// * `recipients` - A slice of [`SilentPaymentCode`] representing the recipients. Those without a
+///   placeholder output in the [`Psbt`] are ignored, e.g. a change code when there is no change
 /// * `secp` - A [`Secp256k1`] context for cryptographic operations
 ///
 /// # Returns
@@ -199,7 +200,23 @@ where
 
     let partial_secret =
         create_silentpayment_partial_secret(&lex_min_outpoint, &scripts_with_secrets)?;
-    let silent_payments = create_silentpayment_scriptpubkeys(partial_secret, recipients)?;
+
+    // Each derived recipient takes the next `k` of its scan key group, and scanning stops at the
+    // first `k` without a matching output. Deriving for a recipient without an output would leave
+    // a gap that hides the following payments of the group from the receiver.
+    let output_spks = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .map(|txout| txout.script_pubkey.clone())
+        .collect::<HashSet<ScriptBuf>>();
+    let recipients_with_output = recipients
+        .iter()
+        .filter(|sp_code| output_spks.contains(&sp_code.get_placeholder_p2tr_spk()))
+        .cloned()
+        .collect::<Vec<SilentPaymentCode>>();
+    let silent_payments =
+        create_silentpayment_scriptpubkeys(partial_secret, &recipients_with_output)?;
 
     update_outputs(psbt, &silent_payments)?;
 

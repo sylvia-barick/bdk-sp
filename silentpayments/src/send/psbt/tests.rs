@@ -128,12 +128,22 @@ mod derive_sp {
         key_provider_mock::{create_key_source, MockKeyProvider},
         setup_sp_codes,
     };
-    use crate::send::{error::SpSendError, psbt::derive_sp};
-    use bitcoin::{
-        ecdsa, hashes::Hash, key::Secp256k1, psbt::KeyRequest, secp256k1::Message,
-        transaction::Version, Amount, EcdsaSighashType, OutPoint, Psbt, ScriptBuf, Sequence,
-        Transaction, TxIn, TxOut, WPubkeyHash, Witness,
+    use crate::{
+        encoding::SilentPaymentCode,
+        receive::scan::Scanner,
+        send::{error::SpSendError, psbt::derive_sp},
     };
+    use bitcoin::{
+        ecdsa,
+        hashes::Hash,
+        key::Secp256k1,
+        psbt::KeyRequest,
+        secp256k1::{Message, SecretKey},
+        transaction::Version,
+        Amount, EcdsaSighashType, Network, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn,
+        TxOut, WPubkeyHash, Witness,
+    };
+    use std::collections::BTreeMap;
 
     #[test]
     fn collect_input_data_error() {
@@ -443,6 +453,88 @@ mod derive_sp {
 
         assert!(result.is_ok());
         assert!(psbt.unsigned_tx.output.is_empty());
+    }
+
+    /// Derives the silent payments of a PSBT with one output per element of `with_output`, and
+    /// returns how many of those outputs the owner of all the codes finds when scanning.
+    ///
+    /// Codes are identified by their label, `None` being the unlabeled one. All of them share the
+    /// same scan key.
+    fn count_outputs_found_by_scanner(
+        recipients: &[Option<u32>],
+        with_output: &[Option<u32>],
+    ) -> usize {
+        let secp = Secp256k1::new();
+        let scan_sk = SecretKey::from_slice(&[0x11; 32]).expect("valid secret key");
+        let spend_pk = SecretKey::from_slice(&[0x22; 32])
+            .expect("valid secret key")
+            .public_key(&secp);
+        let unlabeled =
+            SilentPaymentCode::new_v0(scan_sk.public_key(&secp), spend_pk, Network::Bitcoin);
+
+        let mut label_lookup = BTreeMap::new();
+        let mut get_code = |maybe_label: &Option<u32>| match maybe_label {
+            None => unlabeled.clone(),
+            Some(m) => {
+                let label = SilentPaymentCode::get_label(scan_sk, *m);
+                let label_pk = SecretKey::from_slice(&label.to_be_bytes())
+                    .expect("valid secret key")
+                    .public_key(&secp);
+                label_lookup.insert(label_pk, (label, *m));
+                unlabeled.add_label(label).expect("should succeed")
+            }
+        };
+        let recipients = recipients.iter().map(&mut get_code).collect::<Vec<_>>();
+        let outputs = with_output
+            .iter()
+            .map(|label| get_placeholder_txout(1000, &get_code(label)))
+            .collect::<Vec<_>>();
+
+        let mut psbt = create_test_psbt(outputs);
+        let (priv_key, pubkey, script_pubkey, witness) = create_non_p2tr_input_data();
+        let prevout = TxOut {
+            value: Amount::from_sat(10000),
+            script_pubkey,
+        };
+        psbt.inputs[0]
+            .bip32_derivation
+            .insert(pubkey, create_key_source());
+        psbt.inputs[0].witness_utxo = Some(prevout.clone());
+        psbt.inputs[0].final_script_witness = Some(witness);
+        let key_provider = MockKeyProvider::default().with_public_key(pubkey, priv_key);
+
+        derive_sp(&mut psbt, &key_provider, &recipients, &secp).expect("should succeed");
+
+        let tx = psbt.extract_tx_unchecked_fee_rate();
+        Scanner::new(scan_sk, spend_pk, label_lookup)
+            .scan_tx(&tx, &[prevout])
+            .expect("should succeed")
+            .len()
+    }
+
+    #[test]
+    fn all_recipients_with_output_are_found() {
+        let codes = [Some(0), None];
+        assert_eq!(count_outputs_found_by_scanner(&codes, &codes), 2);
+    }
+
+    // e.g. a wallet paying itself with its change code as first recipient, in a transaction that
+    // ends up without change output.
+    #[test]
+    fn first_recipient_without_output_does_not_hide_payment() {
+        assert_eq!(count_outputs_found_by_scanner(&[Some(0), None], &[None]), 1);
+    }
+
+    #[test]
+    fn middle_recipient_without_output_does_not_hide_payment() {
+        let recipients = [None, Some(0), Some(1)];
+        let with_output = [None, Some(1)];
+        assert_eq!(count_outputs_found_by_scanner(&recipients, &with_output), 2);
+    }
+
+    #[test]
+    fn last_recipient_without_output_does_not_hide_payment() {
+        assert_eq!(count_outputs_found_by_scanner(&[None, Some(0)], &[None]), 1);
     }
 }
 
